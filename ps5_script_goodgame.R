@@ -99,8 +99,96 @@ unrate_results <- tibble(
   MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
 unrate_results
 
+saveRDS(list(table = unrate_results, e_ar = e_ar, e_ridge = e_ridge,
+             e_lasso = e_lasso, n_kept = n_kept, origins = origins),
+        "results/unrate_race.rds")
+
 # There are 420 forecasts in this horse race, which is the number of months from December 1989 to March 2025.
-# 
+# The lasso model performed best with a RMSE of 0.136. The AR1 model performed worst with an RMSE of 0.152. In percent terms, the lasso model is 10.5% better than the AR1 model.
+
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+
+# Our p-value is significantly smaller than 0.05, so we reject the null hypothesis that the two models have equal accuracy. 
+# Our DM stat is 3.8003 which tells us that the lasso model is significantly more accurate than the AR1 model.
+
+tibble(date = fm_u$date[origins], n_kept = n_kept) |>
+  ggplot(aes(date, n_kept)) +
+  geom_line() +
+  labs(title = "Number of series kept by the lasso",
+       x = "Forecast origin", y = "Series kept") +
+  theme_minimal()
+
+# Looking at the graph, it seems like lasso's number of series kept is somewhat all over the place. It starts flat, then has a spike around 1997 and then decreases over time.
+
+## 2.5
+
+penalized_race <- function(target) {
+  d <- fm |> mutate(y_next = lead(.data[[target]])) |> filter(!is.na(y_next))
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  train <- d$date < as.Date("1979-12-01")
+  val   <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  lam <- c(ridge = 0, lasso = 1) |>            # choose lambda on the validation sample
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+
+penalized_race("UNRATE")    # should match your results in 2.4
+penalized_race("HOUST")
+
+# For HOUST, the lasso performed best with RMSE of 0.0761 and ridge did the worst with RMSE of 0.102. 
+# Lasso does much better than ridge because housing starts is a sparse problem: this month's value is by far the most important predictor. Ridge shrinks that parameter and spreads weight across many less useful series, while lasso can drop those and keep a large parameter on current housing starts.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
