@@ -157,26 +157,119 @@ penalized_race("HOUST")
 # For HOUST, the lasso performed best with RMSE of 0.0761 and ridge did the worst with RMSE of 0.102. 
 # Lasso does much better than ridge because housing starts is a sparse problem: this month's value is by far the most important predictor. Ridge shrinks that parameter and spreads weight across many less useful series, while lasso can drop those and keep a large parameter on current housing starts.
 
+## Part 3
 
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
 
+ggplot(elec, aes(x = Temp, y = Peak)) +
+  geom_point(alpha = 0.4) +
+  labs(title = "Daily peak electricity demand vs. maximum temperature",
+       x = "Daily maximum temperature (°C)",
+       y = "Peak demand (GW)") +
+  theme_minimal()
 
+# The graph is somewhat v-shaped which makes sense. The trough of the v is roughly at 22c which makes sense. Most people are comfortable at that temperature and use more electricity when the daily peak goes above or below.
 
+# 3.2
 
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
 
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
 
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
 
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
 
+# The code tries 12 combinations of tuning parameters. The chosen model has depth 2, a learning rate of 0.3, and 100 trees, with a validation RMSE of 0.315 GW. Deeper trees generally do worse than shallow ones, likely because they overfit the 2012 training data, which is only one year of daily observations.
 
+# 3.3
 
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
 
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
 
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
 
+saveRDS(elec_fc, "results/elec_fc.rds")
 
+# Boosting has the lowest RMSE and MAE. 
 
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
 
+#The 2012–2013 maximum peak was 8.90 GW, and five days in January 2014 exceeded it. The forest and boosting under-forecast all five. This is because trees predict from averages of training observations, so they cannot extrapolate well beyond what they have seen. The quadratic regression can, and it forecast at or above the actual peak on all five days, although it overshot by about 1.5 GW on January 16 and 17. This matters to a grid operator because under-forecasting a record peak could leave too little generating capacity and cause blackouts.
 
+# 3.4 
 
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
 
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+
+# Adding yesterday's temperature lowers the quadratic regression's RMSE from 0.337 to 0.272 GW and boosting's from 0.318 to 0.300 GW. The quadratic regression with lagged temperature is now the best model overall, even though boosting was better before. This suggests that building better features can matter more than choosing a fancier model. A simple regression with the right information beat a more complex machine learning method.
 
 
 
