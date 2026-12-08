@@ -271,19 +271,103 @@ elec_accuracy(elec_fc2)
 
 # Adding yesterday's temperature lowers the quadratic regression's RMSE from 0.337 to 0.272 GW and boosting's from 0.318 to 0.300 GW. The quadratic regression with lagged temperature is now the best model overall, even though boosting was better before. This suggests that building better features can matter more than choosing a fancier model. A simple regression with the right information beat a more complex machine learning method.
 
+## Part 4
 
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
 
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
 
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
 
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
 
+#4.3
 
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
 
+# At h = 3, the 3-month change in unemployment works best, with the lowest Brier score (0.0819) and highest AUC (0.884). At h = 12, the term spread works best, with a Brier score of 0.0843 and an AUC of 0.815.
+# Unemployment is a better predictor of a recession in the near term because it shows what is happening currently. The term spread shows expectations about the future that take a while to influence the economy.
 
+# The random forest model does worse than the best logit at either horizon. The forest can end up fitting the quirks of past recessions, while the simpler logit is less prone to overfitting.
 
+rec_raw |>
+  filter(date >= as.Date("1954-01-01"), date <= as.Date("2024-12-01")) |>
+  summarise(recessions_started = sum(diff(USREC) == 1))
 
+# 4.4
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
 
+# The forecast does not give a warning before a recession. It looks like it usually rises once a recession is already underway. This limits its usefulness for a policymaker trying to prevent recessions, since by the time the warning appears it is too late to act.
 
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
 
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+# The forecasts are only partly well calibrated. The 0.1–0.2 group is close, with an average forecast of 13.4% and recessions in 11.8% of months. The forecasts are too high in the 0–0.1 group (6.9% forecast vs. 0.4% actual) and in the 0.4–1 group (60.9% vs. 41.7%). They are too low in the 0.2–0.4 group (27.8% vs. 44.7%).
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+# A TPR of 0.491 means that the model correctly identifies 49.1% of the months that are in a recession. A FPR of 0.0582 means that the model incorrectly identifies 5.82% of the months that are not in a recession as being in a recession. 
+# The model is better at identifying recessions than non recessions.
+# The manufacturer should lower the threshold if missing a recession is more costly than a false alarm
 
 
 
